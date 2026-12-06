@@ -47,6 +47,8 @@ indexpage:
     links:
     - title: Solução híbrida iceberg lakehouse de próxima geração da NetApp e Dremio
       url: dremio-lakehouse-introduction.html
+    - title: 'Diretrizes de boas práticas: Starburst no NetApp StorageGRID'
+      url: starburst-ra-executive-summary.html
     - title: NetApp StorageGRID com Splunk SmartStore
       url: stgr-splunkss-introduction.html
     - title: NetApp E-Series E5700 e Splunk Enterprise

@@ -1,0 +1,533 @@
+---
+sidebar: sidebar 
+permalink: data-analytics/starburst-ra-appendix-a-use-cases.html 
+keywords: use cases, test results, data mesh, data federation, multi-engine, lakeops, gpu, starburst, storagegrid 
+summary: As evidências que sustentam as recomendações, cinco casos de uso com seus objetivos, condições de projeto, procedimento de implementação e resultados. 
+---
+= Apêndice A. evidências de apoio: casos de uso e resultados de testes
+:hardbreaks:
+:allow-uri-read: 
+:nofooter: 
+:icons: font
+:linkattrs: 
+:imagesdir: ../media/
+
+
+[role="lead"]
+Este apêndice contém as evidências que fundamentam as recomendações. Cada um dos cinco casos de uso apresenta seus objetivos, as condições para as quais foi projetado, o procedimento de implementação e os resultados, com a explicação do que cada resultado significa para você.
+
+
+
+[[data-mesh-with-netapp-storagegrid-global-namespace-and-ilm-policy]]
+== Malha de dados com o namespace global e a política de ILM do NetApp StorageGRID
+
+*Caso de uso:* a malha de dados permite que cada domínio de negócios seja proprietário dos seus dados e os publique como um produto que outros domínios podem encontrar e consultar. O risco é que cada consumidor crie sua própria cópia, o que adiciona movimentação de dados, trabalho operacional e números que divergem. Neste caso de uso, uma equipe (empréstimos) publica uma tabela Iceberg, mesh.lending.loan_portfolio, em um bucket do StorageGRID, sbntapmesh. O bucket abrange três locais e tem um nome e um endpoint. Uma segunda equipe (analistas de empréstimos no atacado) encontra a tabela no catálogo compartilhado do Starburst e a consulta em tempo real. Uma terceira equipe (varejo) não pode ver nada até receber acesso. Ninguém cria uma cópia.
+
+Dois controles funcionam em conjunto. O Starburst decide quem pode ler a tabela, e o StorageGRID ILM decide onde os arquivos ficam. Arquivos pequenos de metadados recebem uma cópia completa em cada um dos três sites, e arquivos grandes de dados usam codificação de apagamento 2{plus}1 entre os sites. A governança e o posicionamento são separados, e você pode ver ambos: o Starburst mostra quem pode ler, e o Grid Manager mostra onde cada arquivo fica.
+
+A figura a seguir mostra o produtor, as duas equipes de consumidores, o Starburst Enterprise, o catálogo compartilhado e a grade do StorageGRID de três locais.
+
+.Malha de dados: uma tabela governada em um bucket do StorageGRID, lida no local pela equipe que recebeu acesso.
+image::starburst-ra-data-mesh.png[Arquitetura de malha de dados: um analista de empréstimos no atacado e um analista de varejo enviam SQL para o Starburst Enterprise; as concessões de acesso permitem que a função de atacado leia mesh.lending.loan_portfolio e não dão nenhum acesso à função de varejo; o Starburst lê o bucket sbntapmesh por meio de um endpoint S3 de um grid do NetApp StorageGRID de três sites cuja política de ILM mantém três cópias dos arquivos de metadados e aplica codificação de apagamento 2&#43;1 aos arquivos de dados grandes.]
+
+
+
+[[goals]]
+=== Objetivos
+
+* Publique uma tabela de domínio uma única vez, como um produto de dados governado, sem data mart duplicado.
+* Permita que apenas a equipe certa leia isso, com acesso concedido a uma função de trabalho, não a uma pessoa.
+* Mantenha os consumidores em modo somente leitura, para que o compartilhamento amplo não apresente risco de alterações acidentais.
+* Organize os arquivos por regra: metadados para planejamento rápido e segurança contra perdas no local, dados em massa para menor custo de capacidade.
+* Atribua a cada site um único nome de bucket e um único caminho, sem cópias por site para conciliar.
+
+
+
+
+[[conditions-the-solution-is-designed-for]]
+=== Condições para as quais a solução foi projetada
+
+* Uma equipe produtora e equipes consumidoras compartilham uma plataforma Starburst e um grid do StorageGRID.
+* A grid tem três sites com pools de armazenamento dc1, dc2 e dc3. O bucket usa o nível de consistência global forte, portanto todos os sites precisam concordar antes que uma gravação seja confirmada. Esse nível exige que todos os sites estejam acessíveis, portanto as gravações podem falhar durante uma falha no local.
+* A política de ILM está em vigor antes da primeira carga, com a regra de metadados antes da regra de dados. Arquivos de dados com mais de 1 MB usam codificação de apagamento, e arquivos menores mantêm três cópias completas.
+* O acesso é controlado por funções do Starburst, e as concessões de tabelas são feitas na interface web do Starburst ou na API REST.
+* A tabela testada é pequena: 1.500.000 linhas em um arquivo de dados de 12,48 MB.
+
+
+
+
+[[deployment-procedure]]
+=== Procedimento de implantação
+
+Os passos estão na seção Procedimentos de Implantação. A ordem é importante, pois o ILM coloca um objeto quando ele é gravado.
+
+. Confirme se o catálogo de malha usa o metastore da API Glue e o endpoint S3 do StorageGRID.
+. Crie o bucket sbntapmesh no Tenant Manager e defina seu nível de consistência como strong-global.
+. No Grid Manager, crie três regras ILM (iceberg-metadata, iceberg-data, iceberg-default), todas com Dual commit, e depois a política iceberg-policy nessa ordem. Simule, ative e defina a tag de política iceberg no bucket antes de carregar qualquer dado.
+. Execute a verificação prévia: coloque um objeto de 2 MB em uma chave /data/ no sbntapmesh e confirme se a grade o aceita.
+. A equipe de empréstimos cria o esquema e a tabela, e carrega 1.500.000 linhas com INSERT... SELECT.
+. Crie as funções wholesale_lending_analyst e retail_analyst e conceda as permissões SELECT e SHOW na tabela para a função wholesale na interface web do Starburst ou na API REST.
+. Verifique o acesso (as consultas do analista, a função de varejo recusada, INSERT e DROP recusados) e o posicionamento (réplicas de metadados, arquivo de dados com codificação de apagamento, o mesmo objeto de cada endpoint do site).
+
+
+
+
+[[results]]
+=== Resultados
+
+A tabela abaixo apresenta cada pergunta que fizemos, o que descobrimos e o que isso significa para você.
+
+[cols="25%,36%,39%"]
+|===
+| O que queríamos saber | O que descobrimos | O que isso significa para você 
+
+
+| O Starburst pode usar o grid como a única cópia compartilhada de um produto de dados? | O Starburst criou a tabela e carregou 1.500.000 linhas por meio do endpoint do StorageGRID. A listagem de buckets e a própria lista de arquivos do Starburst para a tabela coincidem. | O produto de dados fica armazenado uma única vez, no seu próprio armazenamento S3, e o Starburst o disponibiliza sem a necessidade de um data mart. 
+
+
+| O ILM posiciona os arquivos da forma que os dados precisam? | No Grid Manager (Object metadata lookup), um arquivo de metadados e o arquivo .stats têm três réplicas cada, uma em dc1, dc2 e dc3. Um arquivo de dados de 12,48 MB é codificado por codificação de apagamento 2{plus}1 (perfil 3sites-4plus2) entre os sites. | Cada site armazena os metadados, e arquivos de dados grandes usam codificação de apagamento em vez de uma cópia completa em cada site. O Grid Manager mostra onde qualquer objeto está, para que você possa verificar uma regra de posicionamento em vez de confiar nela. 
+
+
+| Posso dar a uma equipe acesso a uma tabela e manter as outras equipes fora? | Antes da concessão, o catálogo mesh não está listado e um SELECT é negado. Após a concessão no nível da tabela, o analista de atacado lista a tabela e conta 1.500.000 linhas. A função de varejo é recusada. | No Starburst, você concede acesso por tabela e por função, permitindo publicar um produto de dados para um grupo de consumidores sem expor o restante da malha. 
+
+
+| Um consumidor pode danificar a cópia compartilhada? | As instruções INSERT e DROP TABLE do analista foram recusadas, e a contagem permaneceu em 1.500.000. | Consumidores com permissão somente leitura não podem alterar ou excluir o produto de dados, portanto um erro de uma equipe não afeta as outras. Mantenha a chave do bucket afastada dos consumidores, pois as funções do Starburst não se aplicam ao acesso direto ao S3. 
+
+
+| Os clientes em locais diferentes podem usar o mesmo nome de bucket? | Uma chamada head-object para um objeto de metadados de dois endpoints de site retornou o mesmo tamanho (3,802 B) e o mesmo ETag. | Clientes em diferentes locais usam o mesmo nome de bucket e recebem o mesmo objeto, portanto não há uma cópia da tabela para cada local que precise ser mantida sincronizada. 
+|===
+
+
+[[data-federation-in-risk-analytics-with-storagegrid]]
+== Federação de dados em análises de risco com StorageGRID
+
+*Caso de uso.* A análise de risco precisa de dados históricos do data lake e de uma fonte de referência em tempo real em conjunto. Copiar ambos para um único data warehouse adiciona processos ETL, atraso e números que divergem. Neste caso de uso, a equipe de risco mantém 1,000,000 exposições de crédito como uma tabela Iceberg no bucket risk-golden do StorageGRID. O Starburst une essa tabela a uma tabela PostgreSQL em tempo real em uma única instrução SQL, sem ETL nem cópias.
+
+*Duas regras de segurança.* O Object Lock no risk-golden impede que os arquivos da tabela sejam excluídos ou sobrescritos. Um bucket separado e desbloqueado, risk-branch, permite que outras equipes trabalhem em cópias sem tocar nos dados golden.
+
+.Federação de dados: uma única consulta SQL une dados de risco bloqueados do Iceberg no StorageGRID com uma tabela PostgreSQL ativa.
+image::starburst-ra-data-federation.png[Federação de dados: um analista de risco envia uma consulta SQL para o Starburst Enterprise, que une a tabela Iceberg mesh.risk.exposures (1.000.000 de linhas no bucket Object Lock risk-golden no StorageGRID) com a tabela PostgreSQL ativa account_mapping, lida por meio da função somente leitura starburst_ro; as cópias de trabalho vão para o bucket desbloqueado risk-branch.]
+
+
+
+[[goals]]
+=== Objetivos
+
+* Combine dados históricos de risco no StorageGRID com uma tabela PostgreSQL ativa, sem job de ETL e sem data mart.
+* Deixe que cada fonte filtre aquilo em que é boa, para que apenas as linhas necessárias trafeguem (pushdown).
+* Impeça que os dados dourados sejam excluídos ou alterados, enquanto permanecem consultáveis como qualquer outra tabela.
+* Ofereça às equipes um ambiente para experimentar com cópias sem tocar nos dados de referência.
+
+
+
+
+[[conditions-the-solution-is-designed-for]]
+=== Condições para as quais a solução foi projetada
+
+* Uma equipe de risco, um proprietário do banco de dados e analistas compartilham uma plataforma Starburst e uma grade do StorageGRID.
+* O StorageGRID 12.1 ou posterior com um tenant que possa criar um bucket do Object Lock e um bucket de trabalho.
+* O Starburst Enterprise 2026.6.0 ou posterior no Kubernetes, com um catálogo Iceberg no endpoint do StorageGRID.
+* Uma origem do PostgreSQL acessada por meio de um perfil somente leitura, de modo que o proprietário do banco de dados mantém controle total.
+
+
+
+
+[[deployment-procedure]]
+=== Procedimento de implantação
+
+Os passos, em ordem. A ordem importa.
+
+. Crie o bucket risk-golden com o Object Lock e defina a retenção padrão (Governance, 1 day) antes de carregar qualquer dado.
+. No PostgreSQL, crie o papel somente leitura starburst_ro para que o proprietário do banco de dados decida o que o Starburst pode ler.
+. Adicione o catálogo risk_pg ao Starburst.
+. Crie o esquema e a tabela do Iceberg e carregue 1.000.000 de linhas em risk-golden.
+. Execute a junção federada e compare-a com consultas em cada fonte individualmente.
+. Leia os planos de consulta e execute o comando EXPLAIN ANALYZE para visualizar o pushdown.
+. Tente excluir uma versão bloqueada e reduzir sua retenção.
+. Crie cópias de trabalho no bucket desbloqueado risk-branch.
+
+
+
+
+[[results]]
+=== Resultados
+
+A tabela abaixo apresenta cada pergunta que fizemos, o que descobrimos e o que isso significa para você.
+
+[cols="25%,36%,39%"]
+|===
+| O que queríamos saber | O que descobrimos | O que isso significa para você 
+
+
+| Os dados de risco podem ficar armazenados no StorageGRID e ainda assim serem consultados como qualquer outra fonte? | O Starburst criou a tabela e carregou 1,000,000 linhas em risk-golden por meio do endpoint do StorageGRID. | Os dados de risco permanecem no seu próprio armazenamento S3 no formato aberto Iceberg, e o Starburst os lê onde estão. 
+
+
+| É correto realizar uma junção entre uma tabela Iceberg e uma tabela PostgreSQL ativa? | Uma única instrução retornou 910.000 linhas unidas. 90.000 linhas do Iceberg não possuem conta no PostgreSQL. As contagens e somas correspondem a consultas independentes de origem única. | Você obtém uma resposta de dois sistemas sem job de ETL e sem cópia. Use um anti-join separado para identificar as 90.000 exposições sem uma conta correspondente. 
+
+
+| O mecanismo envia trabalho para cada origem? | O filtro foi executado no PostgreSQL, que retornou 5.000 de 100.000 linhas. O filtro dinâmico não reduziu a varredura do Iceberg. | Um filtro na tabela ativa reduz o que atravessa a rede. Conte com a tabela Iceberg sendo totalmente escaneada, e é aí que a taxa de transferência de leitura do StorageGRID importa. 
+
+
+| Os dados de ouro podem ser apagados ou reescritos? | A exclusão de uma versão bloqueada e a redução da sua retenção foram ambas recusadas (AccessDenied). | Uma credencial comum não pode apagar nem regravar a cópia dourada durante o período de retenção. Somente um usuário com a permissão de bypass de Governance pode substituí-la, e o modo Compliance não permite nenhuma substituição. 
+
+
+| Outras equipes podem trabalhar sem tocar nos dados principais? | A operação CTAS (CREATE TABLE AS SELECT) copiou 1.000.000 de linhas com a mesma soma. As operações INSERT, UPDATE e DELETE funcionaram na cópia em risk-branch, e a tabela dourada permaneceu inalterada. | As equipes criam e modificam suas próprias tabelas no bucket desbloqueado, e a tabela dourada bloqueada permanece como a única fonte da verdade. 
+|===
+
+
+[[multi-engine-access-to-one-iceberg-data-copy]]
+== Acesso de vários mecanismos a uma cópia de dados do Iceberg
+
+*Caso de uso.* As equipes querem escolher o melhor mecanismo para cada tarefa (SQL, em lote, streaming) sem manter uma cópia separada dos dados para cada tarefa. Neste caso de uso, uma tabela Iceberg, mx.events, fica em um bucket do StorageGRID, mx-iceberg. Starburst (análise SQL), Spark (em lote) e Flink (streaming) leem e gravam nela.
+
+*Identidade por mecanismo.* Cada mecanismo tem sua própria identidade do StorageGRID. A chave de identidade, por si só, não pode fazer nada no S3. Ela só pode chamar o STS AssumeRole para obter uma sessão de curta duração com os direitos desse mecanismo.
+
+.Acesso por vários mecanismos: Starburst, Spark e Flink usam uma tabela Iceberg em um bucket do StorageGRID, cada um com suas próprias credenciais de curta duração.
+image::starburst-ra-multi-engine.png[Acesso multi-engine: o Starburst, o Spark e o Flink, cada um com sua própria identidade do StorageGRID, obtêm sessões STS de curta duração e leem e gravam uma tabela do Iceberg no bucket mx-iceberg por meio de um endpoint S3 e STS, com um catálogo do Glue de plano de controle compartilhado, uma política ILM e um log de auditoria que nomeia cada engine.]
+
+
+
+[[goals]]
+=== Objetivos
+
+* Que cada mecanismo leia a mesma tabela e chegue à mesma resposta.
+* Torne uma gravação feita por um mecanismo visível para os outros após o commit, com um único histórico de snapshots.
+* Limitar os direitos de leitura e gravação por mecanismo no armazenamento, não apenas dentro do mecanismo.
+* Mantenha os processos de gravação simultâneos seguros, sem linhas perdidas nem duplicadas.
+* Atribua cada solicitação no log de auditoria ao mecanismo que a fez.
+
+
+
+
+[[conditions-the-solution-is-designed-for]]
+=== Condições para as quais a solução foi projetada
+
+* O Starburst, o Spark e o Flink compartilham um catálogo, a Glue API do plano de controle, portanto cada um encontra a tabela pelo nome.
+* O StorageGRID responde a solicitações S3 e STS no mesmo endpoint, com uma identidade e uma política de confiança por mecanismo.
+* A tabela é criada uma única vez, por um mecanismo, antes que qualquer outro mecanismo escreva nela.
+
+
+
+
+[[deployment-procedure]]
+=== Procedimento de implantação
+
+Os passos, em ordem. A ordem importa.
+
+. Crie o bucket mx-iceberg, as regras de ILM e quatro usuários em cinco grupos no StorageGRID.
+. Comprove as permissões e o STS com a AWS CLI antes de mexer em um mecanismo.
+. Crie as imagens do Spark e do Flink com as bibliotecas Iceberg e S3.
+. Crie um catálogo Starburst por identidade.
+. Crie a tabela uma única vez a partir do Starburst.
+. Conecte o Spark e o Flink ao mesmo catálogo e verifique a mesma tabela e a mesma resposta.
+. Grave em cada mecanismo e verifique se os outros veem os commits.
+. Teste os direitos por meio dos mecanismos e execute processos de gravação simultâneos.
+. Leia o log de auditoria e verifique se cada solicitação indica seu mecanismo.
+
+
+
+
+[[results]]
+=== Resultados
+
+A tabela abaixo lista o que o teste mostrou. Cada linha se limita ao que foi executado.
+
+[cols="25%,36%,39%"]
+|===
+| *O que queríamos saber* | *O que descobrimos* | *O que isso significa para você* 
+
+
+| Todo mecanismo pode depender de uma única cópia da tabela? | O Starburst, o Spark e o Flink leram mx.events (cerca de 5.900 linhas) e retornaram a mesma contagem e soma em quatro caminhos de leitura. | Você pode adicionar ou alterar mecanismos sem copiar dados ou conciliar respostas. 
+
+
+| Uma gravação feita por um mecanismo chega aos outros? | Cada mecanismo escrevia isso, e os outros dois liam isso, em uma cadeia de snapshot e um prefixo de tabela. Um commit era visível dentro de um intervalo de amostragem de 18 s, o que é um limite superior. | Equipes em diferentes engines trabalham com os mesmos dados atuais, sem nenhuma tarefa de sincronização entre elas. 
+
+
+| É possível limitar cada motor ao que ele realmente precisa? | Somente as chaves foram recusadas em todas as cinco chamadas. O leitor não conseguia gravar, o Flink não conseguia excluir, e todas as identidades fora do bucket mx-iceberg foram recusadas. | O StorageGRID aplica os direitos, portanto, um erro em um mecanismo permanece dentro da função desse mecanismo. 
+
+
+| Os gravadores concorrentes permanecem corretos e o que você precisa configurar? | Quatro inserções paralelas do Starburst foram executadas enquanto o Spark e o Flink também gravavam na mesma tabela. Um conflito acontece quando dois mecanismos fazem commit ao mesmo tempo: o primeiro commit vence e o outro é rejeitado. Cada mecanismo tentou novamente por conta própria e todas as inserções foram bem-sucedidas, sem perda nem duplicação de linhas e sem fork. Os gravadores que perderam deixaram arquivos de metadados sem referência (11 em uma execução). | Os mecanismos não precisam de bloqueios nem de código personalizado de nova tentativa. Com muitos processos de gravação em uma tabela, aumente a contagem de novas tentativas de commit da tabela (commit.retry.num-retries). Agende remove_orphan_files com uma retenção maior que a da sua gravação mais longa, para que ele nunca remova arquivos de um commit ainda em andamento. 
+
+
+| Podemos mostrar qual mecanismo acessou os dados? | No log de auditoria do StorageGRID para mx-iceberg, 7.801 solicitações foram atribuídas, cada uma, a um mecanismo, e as chamadas AssumeRole foram registradas. As solicitações recusadas não constam no log. | Você pode responder à pergunta de um auditor sobre quem leu ou gravou os dados. As tentativas negadas não apareceram no log de auditoria, portanto colete os logs do mecanismo se precisar vê-los. 
+|===
+
+
+[[table-maintenance-with-starburst-lakeops-on-storagegrid]]
+== Manutenção de tabelas com o Starburst LakeOps no StorageGRID
+
+*Caso de uso.* As tabelas Iceberg acumulam muitos arquivos pequenos quando os dados chegam em pequenos lotes e muitos arquivos de exclusão pequenos quando linhas são excluídas. Arquivos pequenos tornam as consultas mais lentas, e limpá-los manualmente exige criar e agendar tarefas de manutenção. Neste caso de uso, o Starburst LakeOps executa a manutenção. Ele mescla os arquivos pequenos de uma tabela Iceberg registrada em arquivos maiores (compactação) e remove os arquivos de exclusão que ficam para trás. Ele faz isso no armazenamento do StorageGRID, que permanece na própria grade do cliente. O teste de laboratório usou duas tabelas no bucket lakeops-iceberg: lakeops.maint_test.compaction_target, com 10 inserções de uma linha, e lakeops.maint_test.mixed_ops, com 36 inserções e 4 exclusões.
+
+*Configuração de teste separada.* LakeOps funcionava em seu próprio namespace, lakeops, no Starburst Enterprise. O portal do LakeOps, seu banco de dados PostgreSQL, o serviço do LakeOps e um catálogo do Starburst Enterprise funcionam lá. O LakeOps e o catálogo do Starburst Enterprise usam uma chave do StorageGRID limitada ao bucket lakeops-iceberg.
+
+.Manutenção de tabelas: LakeOps compacta pequenos arquivos Iceberg em um bucket do StorageGRID, usando uma chave limitada a esse bucket.
+image::starburst-ra-lakeops-maintenance.png[Manutenção de tabelas: o Starburst LakeOps (portal, coordenador e dois workers, no namespace lakeops) registra o catálogo Iceberg, lê os metadados da tabela e compacta 10 pequenos arquivos de dados em 1 no bucket lakeops-iceberg do StorageGRID, usando uma chave limitada a esse bucket; outro bucket é recusado com AccessDenied.]
+
+
+
+[[goals]]
+=== Objetivos
+
+* Mescle automaticamente vários arquivos pequenos do Iceberg em menos arquivos maiores, sem necessidade de uma tarefa de manutenção escrita manualmente.
+* Mantenha compactas as tabelas com muitas inserções e exclusões e remova os arquivos de exclusão que a compactação deixa para trás.
+* Mantenha os dados no storage StorageGRID do próprio cliente, em arquivos Iceberg abertos.
+* Limite o que o serviço de manutenção pode acessar a um único bucket.
+* Gerencie catálogos e a manutenção de tabelas a partir de um único portal.
+* Teste ao lado da produção sem alterar a produção.
+
+
+
+
+[[conditions-the-solution-is-designed-for]]
+=== Condições para as quais a solução foi projetada
+
+* Um cluster Kubernetes com um namespace separado para o LakeOps e o Starburst Enterprise 2026.6.0 ou posterior para o portal, o serviço LakeOps e o catálogo do Starburst Enterprise.
+* Um tenant do StorageGRID 12.1 ou posterior que possa criar um bucket e um usuário cuja política esteja limitada a esse bucket.
+* Os pods se comunicam entre si e com o endpoint S3 por meio de nomes DNS completos no cluster. Nos nós de laboratório com duas interfaces de rede, foram necessárias rotas de host.
+* As tabelas estão registradas para manutenção no portal. As tabelas testadas são pequenas: uma com 10 arquivos de uma linha cada, e outra com 565 linhas após 36 inserções e 4 exclusões.
+
+
+
+
+[[deployment-procedure]]
+=== Procedimento de implantação
+
+Os passos, em ordem. A ordem importa.
+
+. Verifique primeiro o cluster e a versão de produção, somente leitura.
+. No StorageGRID, crie o bucket lakeops-iceberg, um grupo com uma política restrita a ele, um usuário e uma chave. Verifique se outro bucket é recusado.
+. Armazene a chave em um segredo do Kubernetes no namespace lakeops e instale o PostgreSQL para o portal.
+. Instale o portal (Starburst Enterprise) e verifique seus endpoints livez e readyz.
+. Instale LakeOps (o chart do icehouse): um coordenador e dois workers.
+. Instale o catálogo Starburst Enterprise com catalog.management=LIVE e registre-o como um backend no portal.
+. Se os nós tiverem duas interfaces de rede, corrija o roteamento de pod para pod (nomes DNS completos; rotas de host no laboratório).
+. Crie o catálogo Iceberg lakeops e registre-o para manutenção no portal.
+. Crie a tabela e insira 10 linhas uma a uma, o que resultará em 10 arquivos de dados.
+. Reinicie o coordenador e os workers do LakeOps juntos e, em seguida, observe a contagem de arquivos e o log do coordenador.
+. Verifique se as linhas estão intactas após a compactação.
+. Crie uma segunda tabela, insira 5 lotes de 100 linhas e 20 linhas individuais, e registre a contagem de linhas e os arquivos.
+. Exclua linhas e insira mais, depois registre a contagem de linhas, as somas e os arquivos, incluindo os arquivos de exclusão por posição.
+. Acompanhe a contagem de arquivos por 12 minutos, depois reinicie o coordenador e os workers juntos e verifique as linhas e os arquivos.
+. Reinicie uma segunda vez para que a limpeza de exclusões pendentes remova os arquivos de exclusão restantes e verifique as linhas e os arquivos.
+
+
+
+
+[[results]]
+=== Resultados
+
+A tabela abaixo apresenta cada pergunta que fizemos, o que descobrimos e o que isso significa para você.
+
+[cols="25%,36%,39%"]
+|===
+| O que queríamos saber | O que descobrimos | O que isso significa para você 
+
+
+| É possível executar a manutenção com uma chave limitada a um único bucket? | As operações de inserção, obtenção e exclusão funcionaram em lakeops-iceberg com a chave de escopo. O outro bucket que tentamos retornou AccessDenied. | O LakeOps não precisa de uma chave para todo o grid. Forneça a ele uma chave e uma política para os buckets que ele mantém, para que não possa acessar buckets fora dessa política. 
+
+
+| O LakeOps inicia corretamente e registra um catálogo? | Os endpoints ativos e prontos do portal retornaram 200. O portal, o LakeOps coordinator, dois workers e o catálogo Starburst Enterprise estavam em execução no 2026.6.0 ou posterior. O registro do catálogo lakeops por meio da API do portal retornou HTTP 201, e SHOW CATALOGS o exibe. | A configuração consiste em uma única chamada de registro no seu catálogo Iceberg, sem cópia dos dados. 
+
+
+| Os arquivos pequenos são mesclados sem alterar os dados? | Dez inserções de linha única geraram 10 arquivos de dados. Após o reinício, havia 1 arquivo de dados com as mesmas 10 linhas e uma soma de x igual a 45. O log do coordenador não mostrou nenhuma linha de armazenamento negado. | Os arquivos provenientes de inserções graduais ou cargas frequentes são mesclados em um único arquivo, sem alteração nas respostas, utilizando apenas a chave de escopo. 
+
+
+| Quando o LakeOps detecta uma tabela que é carregada depois de ser iniciado? | O planejador planeja uma tabela uma vez, quando a vê pela primeira vez. Uma tabela carregada após o início do planejador permaneceu com 10 arquivos por 4 minutos e com 36 arquivos de dados e 12 arquivos de exclusão por 12 minutos no segundo teste. Após reiniciar, ela compactou. | Reinicie o coordenador do LakeOps e os workers juntos após carregar uma nova tabela. Inclua isso no runbook de carga, ou a tabela manterá seus arquivos pequenos. 
+
+
+| Será que consegue lidar com uma tabela que tenha inserções e instruções DELETE misturadas? | mixed_ops (25 inserções, 3 exclusões, mais 11 inserções e mais 1 exclusão) tinha 36 arquivos de dados, 12 arquivos de exclusão e 565 linhas. Após reiniciar, ele tinha 1 arquivo de dados com as mesmas 565 linhas, sum(val) 27,940, sum(id) 694,140 e a mesma divisão por grupo, e as linhas excluídas não foram levadas para o novo arquivo. Restaram 10 arquivos de exclusão, e um segundo reiniciar os removeu (delete_files_removed=10). Essa limpeza não foi executada novamente por conta própria nos 9 minutos entre as reinicializações. | A compactação mantém as respostas corretas em uma tabela com exclusões em nível de linha. Foram necessárias duas passadas para limpar os arquivos de exclusão, portanto verifique a contagem de arquivos de exclusão após a manutenção e execute-a novamente se ainda houver algum. 
+|===
+*O que o portal LakeOps mostra.* A página do portal de uma tabela informa o que o LakeOps fez com ela, e as duas figuras abaixo mostram as duas tabelas testadas. Para compaction_target, a página mostra 10 arquivos compactados, 1 arquivo de dados atual, 0 arquivos de exclusão e 0 erros; a compactação removeu 10 arquivos e adicionou 1. Para mixed_ops, ela mostra 36 arquivos compactados, 1 arquivo de dados atual, 565 registros e 0 erros; a compactação removeu 36 arquivos e adicionou 1. A página ainda lista 10 arquivos de exclusão, os 10 que restaram após a compactação, que a limpeza de exclusões pendentes removeu após reiniciar pela segunda vez. Ambas as páginas também listam a expiração de snapshot, a reescrita de arquivo de manifesto e a remoção de arquivos órfãos; o teste não verificou os resultados.
+
+.Portal do LakeOps, tabela compaction_target: 10 arquivos de dados compactados em 1, sem erros.
+image::starburst-ra-lakeops-portal-compaction-target.png[LakeOps página do portal para a tabela compaction_target: tamanho da tabela 276 B, número de registros 10, 10 arquivos compactados nos últimos 30 dias, 0 B de armazenamento recuperado, 0 erros; 1 arquivo de dados atual, 0 arquivos de exclusão, 3 snapshots; a compactação removeu 10 arquivos e adicionou 1; expiração de snapshot, reescrita do arquivo de manifesto e remoção de arquivos órfãos são listadas; um gráfico mostra 10 arquivos de dados compactados]
+
+.LakeOps portal, tabela mixed_ops: 36 arquivos compactados em 1 arquivo de dados, sem erros.
+image::starburst-ra-lakeops-portal-mixed-ops.png[LakeOps página do portal para a tabela mixed_ops: tamanho da tabela 13,8 kB, contagem de registros 565, 36 arquivos compactados nos últimos 30 dias, 0 B de armazenamento recuperado, 0 erros; 1 arquivo de dados atual, 10 arquivos de exclusão, 3 snapshots; a compactação removeu 36 arquivos e adicionou 1; a expiração de snapshot, a regravação do arquivo de manifesto e a remoção de arquivos órfãos estão listadas; os gráficos mostram 36 arquivos de dados compactados e os arquivos de exclusão compactados]
+
+
+
+[[gpu-accelerated-sql-analytics-with-storagegrid]]
+== Análise SQL acelerada por GPU com StorageGRID
+
+*Caso de uso.* As equipes de análise perguntam se as GPUs tornam o SQL em um data lakehouse mais rápido e em quanto. Este caso de uso responde essa pergunta sobre tabelas Iceberg no StorageGRID com um teste. O teste compara um worker de CPU com um worker NVIDIA A100 no TPC-H em fatores de escala 100, 200 e 300. Ele foi executado no cluster Kubernetes RKE2 do laboratório CPOC (customer proof of concept) e leu tabelas Iceberg na grade do StorageGRID. O DGX A100 entrou no cluster como um nó de GPU com taint. Ambos os mecanismos executaram o Starburst Enterprise 2026.6.0.
+
+*Teste de GPU (TPC-H).* O Starburst Enterprise com execução em GPU (um NVIDIA DGX A100 com 8 GPUs A100 de 40 GB) e a mesma versão sem GPUs executam as 22 consultas TPC-H nas mesmas tabelas Iceberg no StorageGRID. O teste compara um worker de CPU com um worker A100 em fatores de escala 100, 200 e 300, com um fluxo de consultas, e verifica se os dois mecanismos retornam resultados iguais.
+
+*Configuração de teste de GPU.* O DGX A100 (host s5: 2 AMD EPYC 7742, 1 TiB de memória, Ubuntu 24.04) foi adicionado ao cluster RKE2 existente como um nó de GPU com taint. O NVIDIA GPU Operator v26.7.2 expôs suas 8 GPUs (o driver do host 580.159.03 já estava instalado). Duas versões do Starburst Enterprise foram executadas lado a lado: sep-cpu (um worker no nó Lenovo SR630 s2, 2 Xeon Gold 5218R, 40 núcleos, 755 GiB) e sep-gpu (um worker no s5 com um A100). Ambas leram as tabelas Iceberg no bucket tpch-3tb-iceberg do StorageGRID por meio do catálogo JDBC do Iceberg iceberg_nocache. Uma versão foi executada de cada vez.
+
+A figura a seguir mostra a rede do ambiente CPOC da NetApp, onde o teste de GPU foi executado. Os servidores Lenovo s1 a s4 e o DGX A100 (s5) se conectam à rede Data/Client (192.168.122.0/24, 100 Gb), e s1 a s4 também têm um link de gerenciamento na rede POC (10.61.122.0/24). O AFF A250 fornece NFS na rede Data/Client. Os nós do StorageGRID se conectam às redes Data/Client, Grid (192.168.0.0/24) e Admin (192.168.2.0/24), e o endpoint S3 é `+https://cpoccloud.com:10443/+`
+
+.Conectividade de rede do CPOC: servidores, o DGX A100, o AFF A250 e os nós do StorageGRID em quatro redes.
+image::starburst-ra-cpoc-network.png[Conectividade de rede do ambiente CPOC da NetApp, onde o teste de GPU foi executado, representada com ícones de rede da NetApp. Cada uma das quatro redes é mostrada como um ícone de switch. A rede POC (10.61.122.0/24, 1 Gb) transporta o gerenciamento dos servidores s1 a s4 (Lenovo SR630, 10.61.122.151 a .154) e do jumphost. O DGX A100 (s5) tem uma conexão de gerenciamento separada de 1 Gb. A rede de dados/cliente (192.168.122.0/24, 100 Gb) conecta s1 a s4 (192.168.122.151 a .154), o DGX A100 (192.168.122.158), o AFF A250 (ONTAP 9.19.1, NFS) e os nós do StorageGRID. O StorageGRID 12.1.0 (tenant POC5856, endpoint S3 `+https://cpoccloud.com:10443/+`) tem o Gateway Node sg1200-1 com um cache de 1,86 TB, o Admin Node sg1000-3, seis nós de storage all-flash SGF6212 e três nós de storage all-flash SGF6112. A rede Grid (192.168.0.0/24, 100 Gb) e a rede Admin (192.168.2.0/24, 100 Gb) conectam os nós do StorageGRID.]
+
+.Teste de GPU vs CPU: um worker de CPU e um worker A100, dados Iceberg no StorageGRID.
+image::starburst-ra-gpu-cpu-test-architecture.png[Arquitetura do teste de GPU vs CPU: um cluster Kubernetes RKE2. A versão de CPU, sep-cpu, executa um worker no nó s2 (limite de 32 CPUs) com o coordenador em s1; a versão de GPU, sep-gpu, executa um pod de worker no nó DGX A100 s5 usando uma GPU A100 de 40 GB, com as outras 7 GPUs ociosas. Ambas leem tabelas Iceberg (esquemas tpch_sf100, tpch_sf200, tpch_sf300) no bucket tpch-3tb-iceberg do StorageGRID por meio do catálogo JDBC do Iceberg; apenas uma versão é executada por vez.]
+
+.Teste B: um worker de CPU contra um worker A100 nas mesmas tabelas Iceberg.
+image::starburst-ra-gpu-cpu-one-query.png[Como uma consulta é executada na comparação com um único worker: o coordenador planeja a consulta e, em seguida, um worker de CPU (limite de 32 núcleos por pod em um nó de 40 núcleos, 120 GB de memória de consulta) ou um worker A100 (gpu_execution_enabled=true, pool de memória da GPU de 38,87 GB) a executa. Soma dos tempos das 22 consultas: CPU 132 s no sf100, 262 s no sf200, 400 s no sf300; GPU 140 s, 167 s e 302 s. Nenhuma consulta falhou em nenhum dos mecanismos (0 de 22 em cada escala). Ambos leem as mesmas tabelas Iceberg no StorageGRID.]
+
+
+
+[[goals]]
+=== Objetivos
+
+* Descubra onde o Starburst acelerado por GPU executa o SQL TPC-H mais rápido que o Starburst somente com CPU nas mesmas tabelas Iceberg no StorageGRID e onde isso não acontece.
+* Compare um worker de CPU com um worker A100 em fatores de escala 100, 200 e 300, com um fluxo de consultas, para separar o mecanismo do tamanho do cluster.
+* Verifique se ambos os mecanismos retornam resultados iguais para cada consulta que ambos concluírem.
+* Registre as falhas de cada mecanismo e suas causas.
+
+
+
+
+[[conditions-the-solution-is-designed-for]]
+=== Condições para as quais a solução foi projetada
+
+* Um banco de dados PostgreSQL externo para o catálogo JDBC do Iceberg.
+* Um cluster Kubernetes com um nó de GPU: um DGX A100 ou outro host com NVIDIA GPUs e o NVIDIA driver instalado no host.
+* O NVIDIA GPU Operator (v26.7.2 no laboratório) com o device plugin e um rótulo e taint de nó (starburst/pool=gpu e nvidia.com/gpu no laboratório) para que apenas a release de GPU seja executada ali.
+* Um caminho da rede de pods entre o nó da GPU e os outros nós.
+* Uma licença Starburst e acesso ao registro Starburst para as imagens do Starburst Enterprise 2026.6.0.
+* Um catálogo JDBC do Iceberg e um bucket do StorageGRID (tpch-3tb-iceberg) com as tabelas TPC-H carregadas: fatores de escala 100, 200 e 300.
+
+
+
+
+[[deployment-procedure]]
+=== Procedimento de implantação
+
+Os passos, em ordem. A ordem importa.
+
+. Para o teste de GPU, adicione o DGX A100 (s5) ao cluster RKE2 como um nó agente com o rótulo starburst/pool=gpu e o taint nvidia.com/gpu=true:NoSchedule, e corrija a rede do pod entre s5 e os outros nós.
+. Instale o NVIDIA GPU Operator v26.7.2 com driver.enabled=false e toolkit.enabled=false (usando o driver do host e o runtime do contêiner) e verifique se s5 oferece 8 nvidia.com/gpu.
+. Instale a versão de CPU sep-cpu (um worker, em s2) e a versão de GPU sep-gpu (um worker em s5 com uma A100) a partir do mesmo chart e dos mesmos values do Starburst Enterprise 2026.6.0, com o catálogo JDBC Iceberg iceberg_nocache.
+. Ative a execução por GPU: defina a propriedade de sessão oculta gpu_execution_enabled=true em todas as sessões de GPU.
+. Carregue as tabelas tpch_sf100, tpch_sf200 e tpch_sf300 com o comando CREATE TABLE AS a partir do gerador tpch do Starburst e compare a contagem de linhas com a do gerador.
+. Execute as 22 consultas com um fluxo em cada versão com fator de escala 100 (3 execuções), 200 (2 execuções) e 300 (2 execuções) e em seguida compare os resultados.
+
+
+
+
+[[results]]
+=== Resultados
+
+*Um worker de CPU contra um worker A100 (TPC-H, fatores de escala 100, 200 e 300).* A tabela lista as somas dos tempos de consulta.
+
+[cols="17%,16%,16%,16%,16%,19%"]
+|===
+| Fator de escala | CPU, 1 worker | GPU, 1 worker(s) | Tempo de CPU / tempo de GPU | Execuções com falha, CPU / GPU | Consultas contabilizadas 
+
+
+| sf100 | 132 | 140 | 0,94 | 0 / 0 | 22 (média de 3 execuções) 
+
+
+| sf200 | 262 | 167 | 1,57 | 0 / 0 | 22 (média de 2 execuções) 
+
+
+| sf300 | 400 | 302 | 1,33 | 0 / 0 | 22 (média de 2 execuções) 
+|===
+*O que os números mostram.* Os tempos são somas dos tempos de consulta, não os tempos totais de toda a execução. Em cada fator de escala, os resultados corresponderam em todas as 22 consultas. A GPU foi mais rápida no fator de escala 200 (1,57 vez) e no fator de escala 300 (1,33 vez), e mais lenta no fator de escala 100 (0,94 vez). No fator de escala 200, a GPU foi mais rápida em 13 das 22 consultas, e no fator de escala 300, em 10. Q9 e Q13 explicam a maior parte do ganho: no fator de escala 200, elas economizam 73,8 s da diferença de 95,0 s entre os dois mecanismos (78%). No fator de escala 300, elas economizam 99,5 s, o que é mais do que toda a diferença de 98,4 s, portanto, nas outras 20 consultas, os dois mecanismos ficaram no mesmo nível (CPU 273,6 s, GPU 274,7 s). A GPU foi mais rápida em ambos os fatores de escala em nove consultas (Q1, Q3, Q4, Q5, Q9, Q10, Q13, Q21 e Q22), e a CPU foi mais rápida em ambos em oito (Q2, Q6, Q11, Q12, Q15, Q17, Q19 e Q20), cada uma abaixo de 20 s no worker da CPU. Q8, Q14, Q16 e Q18 foram mais rápidas na GPU apenas no fator de escala 200, e Q7 apenas no fator de escala 300. A última tabela da seção "O que o cliente ganha" lista todas as consultas em que a GPU foi mais rápida.
+
+
+
+[[what-the-customer-gains]]
+=== O que o cliente ganha
+
+Os testes compararam o Starburst executado somente com CPU e com aceleração por GPU nas mesmas tabelas Iceberg do StorageGRID. O gráfico, as tabelas e as figuras abaixo mostram onde a GPU apresentou ganho e onde a CPU teve desempenho igual ou superior.
+
+.Ganho de velocidade da GPU em cada fator de escala: tempo da CPU dividido pelo tempo da GPU, sendo a GPU mais rápida à direita de 1x.
+image::starburst-ra-gpu-speedup-by-scale-factor.png[Gráfico de barras horizontais do ganho de velocidade da GPU, tempo de CPU dividido pelo tempo de GPU, com uma linha de referência em 1x em escala logarítmica: sf100 0,94x (CPU 132,0 s, GPU 140,1 s), sf200 1,57x (CPU 262,3 s, GPU 167,3 s), sf300 1,33x (CPU 400,0 s, GPU 301,6 s). Um worker em cada caso, 22 consultas, os resultados corresponderam em todas as consultas.]
+
+[cols="31%,11%,11%,47%"]
+|===
+| Comparação | CPU | GPU | O que significa 
+
+
+| 1 worker cada, sf300, 22 consultas | 400,0 s | 301,6 s | A GPU é 1,33 vezes mais rápida e apresentou melhor desempenho em 10 de 22 consultas 
+
+
+| 1 worker cada, sf200, 22 consultas | 262,3 s | 167,3 s | A GPU é 1,57 vezes mais rápida e teve melhor desempenho em 13 de 22 consultas 
+
+
+| 1 worker cada, sf100, 22 consultas | 132,0 s | 140,1 s | CPU 1,06 vezes mais rápida (GPU 0,94 vez tão rápida) 
+
+
+| Consulta 9 sozinha, sf200, 1 worker cada | 75,3 s | 11,4 s | GPU 6,58 vezes mais rápida (5,00 vezes no sf300) 
+|===
+.O que o cliente obtém com o StorageGRID e o Starburst: uma cópia dos dados, dois mecanismos e resultados mensuráveis.
+image::starburst-ra-gpu-value-map.png[Mapa de valor. Esquerda: o NetApp StorageGRID mantém uma cópia dos dados, com tabelas Iceberg em arquivos Parquet abertos, lidas por ambos os mecanismos sem cópia de dados. Meio: o Starburst Enterprise SEP 2026.6.0 com uma versão de CPU (1 worker de CPU) e uma versão de GPU (1 worker NVIDIA A100), os resultados coincidiram em 22 de 22 consultas em cada escala. Direita: 1,57x mais rápido em sf200, 1,33x mais rápido em sf300 e 0,94x em sf100, onde dados pequenos e consultas curtas (Q2, Q6, Q11, Q12, Q15) favorecem a CPU.]
+
+Com um fator de escala de 300, um A100 foi mais rápido do que um worker de CPU em 10 das 22 consultas, e a CPU foi mais rápida nas outras 12.
+
+.Aumento de velocidade por consulta de um A100 em relação a um worker de CPU com fator de escala 300.
+image::starburst-ra-gpu-speedup-sf300.png[Gráfico de barras do ganho de velocidade por consulta em sf300, tempo de CPU dividido pelo tempo de GPU em escala logarítmica, um worker de CPU contra um worker A100, média de 2 execuções. A GPU é mais rápida em 10 das 22 consultas: Q1 1,23x, Q3 1,08x, Q4 1,24x, Q5 1,57x, Q7 1,35x, Q9 5,00x, Q10 1,60x, Q13 3,62x, Q21 1,15x, Q22 1,22x. A CPU é mais rápida nas outras 12, por exemplo, Q2 0,43x, Q11 0,46x, Q15 0,58x, Q12 0,68x.]
+
+Com um fator de escala de 200, um A100 foi mais rápido do que um worker de CPU em 13 das 22 consultas, e a CPU foi mais rápida nas outras nove.
+
+.Aumento de velocidade por consulta de um A100 em relação a um worker de CPU com fator de escala de 200.
+image::starburst-ra-gpu-speedup-sf200.png[Gráfico de barras do ganho de velocidade por consulta em sf200, tempo de CPU dividido pelo tempo de GPU em escala logarítmica, um worker de CPU contra um worker A100, média de 2 execuções. A GPU é mais rápida em 13 das 22 consultas: Q1 1.31x, Q3 1.20x, Q4 1.28x, Q5 1.92x, Q8 1.11x, Q9 6.58x, Q10 1.98x, Q13 4.38x, Q14 1.14x, Q16 1.34x, Q18 1.12x, Q21 1.39x, Q22 1.60x. A CPU é mais rápida nas outras 9, por exemplo, Q12 0.58x e Q15 0.66x.]
+
+A tabela a seguir lista todas as consultas em que a GPU foi mais rápida que a CPU com fator de escala 200, com fator de escala 300 ou em ambos (média de 2 execuções). O ganho de velocidade é o tempo da CPU dividido pelo tempo da GPU. A GPU foi mais rápida em ambos os fatores de escala em nove consultas (Q1, Q3, Q4, Q5, Q9, Q10, Q13, Q21 e Q22). Foi mais rápida com fator de escala 200 apenas em Q8, Q14, Q16 e Q18, e com fator de escala 300 apenas em Q7. A CPU foi mais rápida em ambos os fatores de escala em Q2, Q6, Q11, Q12, Q15, Q17, Q19 e Q20
+
+[cols="14%,10%,10%,10%,10%,10%,10%,26%"]
+|===
+| Consulta | CPU(s) sf200 | GPU(s) sf200 | aceleração do sf200 | CPU(s) do sf300 | GPUs sf300 | aceleração do sf300 | GPU mais rápida em 
+
+
+| Q1 | 7,4 | 5,7 | 1,31 | 11,4 | 9,3 | 1,23 | sf200 e sf300 
+
+
+| Q3 | 9,2 | 7,7 | 1,20 | 14,8 | 13,7 | 1,08 | sf200 e sf300 
+
+
+| Q4 | 8,6 | 6,7 | 1,28 | 14,8 | 12,0 | 1,24 | sf200 e sf300 
+
+
+| Q5 | 15,9 | 8,3 | 1,92 | 23,2 | 14,8 | 1,57 | sf200 e sf300 
+
+
+| Q7 | 8,1 | 8,5 | 0,95 | 19,7 | 14,6 | 1,35 | Somente sf300 
+
+
+| Q8 | 9,8 | 8,8 | 1,11 | 14,9 | 16,2 | 0,92 | Somente sf200 
+
+
+| Q9 | 75,3 | 11,4 | 6,58 | 105,8 | 21,2 | 5,00 | sf200 e sf300 
+
+
+| Q10 | 17,6 | 8,9 | 1,98 | 25,8 | 16,1 | 1,60 | sf200 e sf300 
+
+
+| Q13 | 12,8 | 2,9 | 4,38 | 20,6 | 5,7 | 3,62 | sf200 e sf300 
+
+
+| Q14 | 4,9 | 4,3 | 1,14 | 7,3 | 7,4 | 0,99 | Somente sf200 
+
+
+| Q16 | 3,2 | 2,3 | 1,34 | 4,8 | 6,0 | 0,80 | Somente sf200 
+
+
+| Q18 | 13,3 | 11,8 | 1,12 | 21,0 | 21,4 | 0,98 | Somente sf200 
+
+
+| Q21 | 31,4 | 22,6 | 1,39 | 46,4 | 40,2 | 1,15 | sf200 e sf300 
+
+
+| Q22 | 3,2 | 2,0 | 1,60 | 5,4 | 4,4 | 1,22 | sf200 e sf300 
+|===
+[cols="45%,10%,45%"]
+|===
+| Carga de trabalho | Mecanismo | Evidências nesses testes 
+
+
+| Junções e agregações extensas em tabelas maiores (Q9, Q13, Q5 e Q10 em sf200 e sf300) | GPU | Um A100 superou um worker de CPU em cada caso, de 1,57 a 6,58 vezes. A última tabela da seção "O que o cliente ganha" lista todas as consultas em que a GPU foi mais rápida. 
+
+
+| Dados pequenos (sf100) ou consultas curtas (menos de 20 s no worker da CPU: Q2, Q6, Q11, Q12, Q15, Q17, Q19 e Q20) | CPU | A CPU foi tão rápida quanto ou mais rápida em sf200 e sf300 (a GPU foi 0,94 vezes mais rápida em sf100) 
+
+
+| Qualquer uma das opções acima | Qualquer | Ambos os mecanismos leem a mesma cópia do Iceberg no StorageGRID, portanto a escolha não requer cópia de dados 
+|===
+O laboratório executou releases separadas de CPU e GPU e ativou a execução em GPU com a propriedade de sessão gpu_execution_enabled=true. O laboratório não testou o roteamento automático por consulta entre os dois releases.
+
+*Limites conhecidos antes da compra.* A CPU foi mais rápida em Q2, Q6, Q11, Q12, Q15, Q17, Q19 e Q20 em ambos os fatores de escala. O teste usou um worker em cada versão, fatores de escala de 100 a 300 e um fluxo de consultas. Ele não testou outros modelos de GPU, mais de uma GPU para uma consulta, vários fluxos de consultas nem conjuntos de dados grandes o suficiente para exceder o pool de memória da GPU de 38,87 GB.

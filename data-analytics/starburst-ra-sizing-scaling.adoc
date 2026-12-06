@@ -1,0 +1,71 @@
+---
+sidebar: sidebar 
+permalink: data-analytics/starburst-ra-sizing-scaling.html 
+keywords: sizing, scaling, workers, throughput, p95, starburst, storagegrid 
+summary: Os parâmetros que dimensionam um lakehouse do Starburst e do StorageGRID e como a taxa de transferência e a latência mudaram à medida que workers de CPU foram adicionados. 
+---
+= Orientações sobre dimensionamento e escalabilidade
+:hardbreaks:
+:allow-uri-read: 
+:nofooter: 
+:icons: font
+:linkattrs: 
+:imagesdir: ../media/
+
+
+[role="lead"]
+Dimensione com base na carga de trabalho, não apenas no volume de dados. A primeira tabela lista as entradas e por onde começar para cada uma. A segunda tabela mostra como a taxa de transferência e a latência mudaram à medida que workers de CPU foram adicionados, o que você pode usar como ponto de partida para o dimensionamento do Starburst. Os valores marcados como [Starburst a fornecer] vêm das diretrizes de dimensionamento do Starburst.
+
+[cols="26%,26%,48%"]
+|===
+| Entrada de dimensionamento | O que decide | Ponto de partida 
+
+
+| Fluxos de consultas simultâneas e o p95 que você precisa | Número de workers da CPU. | Use a tabela de escalabilidade abaixo. Com quatro fluxos, o p95 caiu de 125,4 s em um worker para 20,5 s em quatro. 
+
+
+| Maior junção ou agregação | Memória por worker e memória da GPU, se você usar GPUs. | Memória por trabalhador: 80 GB ou mais. Uma consulta que precisa de mais do que o pool de memória da GPU falha na GPU, e o pool A100 no laboratório era de 38,87 GB. 
+
+
+| Volume de dados e tamanho do arquivo | A capacidade do StorageGRID e o limite de tamanho do ILM. | Arquivos de até 1 MB mantêm uma cópia completa por site, e arquivos maiores usam codificação de apagamento 2{plus}1 (cerca de 1,5 vezes os dados, em vez de 3 vezes). Verifique a distribuição real do tamanho dos seus arquivos antes de prometer uma economia de capacidade e compacte arquivos pequenos com LakeOps. 
+
+
+| Sites e a falha à qual você deve sobreviver | Número de locais, esquema de codificação de apagamento e nível de consistência. | 2{plus}1 em três locais sobrevive à perda de um local. Escolha o nível de consistência conforme descrito em Decisões de projeto. 
+
+
+| Período de retenção | Modo Object Lock e a capacidade que as versões bloqueadas ocupam. | Defina a retenção para não mais tempo do que o necessário para manter os dados. Arquivos bloqueados, incluindo os metadados, não podem ser removidos até que a retenção termine, portanto contabilize-os na capacidade. 
+
+
+| Motores e gravadores | Funções STS, novas tentativas de commit e manutenção. | Uma identidade e função STS por mecanismo, novas tentativas de commit em cada gravador e um cronograma de manutenção. Quatro gravadores paralelos não causaram nenhuma linha perdida ou duplicada no laboratório. 
+
+
+| Leituras repetidas dos mesmos dados | Se deve adicionar um nó de cache. | Adicione um somente quando as leituras de armazenamento limitarem a consulta. Na execução do TPC-DS, os processos usaram cerca de 31 dos 32 núcleos e o StorageGRID permaneceu abaixo de 14% de uso da CPU, então os processos definiram o limite. 
+|===
+[cols="15%,22%,20%,20%,23%"]
+|===
+| Workers da CPU | Consultas por hora, 1 fluxo (duas rodadas) | Consultas por hora, 4 fluxos | p95 em 4 fluxos (s) | Taxa de transferência vs. 1 worker, 4 fluxos 
+
+
+| 1 | 300 e 303 | 352 | 125,4 | 1,0 vezes 
+
+
+| 2 | 461 e 528 | 663 | 78,9 | 1,9 vezes 
+
+
+| 3 | 717 e 836 | 1.108 | 27,5 | 3,1 vezes 
+
+
+| 4 | 797 e 964 | 1.330 | 20,5 | 3,8 vezes 
+|===
+* *Adicione workers para escalar a computação.* A taxa de transferência aumentou com cada worker adicionado, sem nenhuma alteração no armazenamento. O aumento de 3 para 4 workers resultou em 20% mais taxa de transferência com quatro fluxos e de 11% a 15% com um fluxo, portanto cada worker adicional gera um ganho menor. Adicione workers quando o p95 aumentar e pare quando o ganho não justificar mais o custo.
+* *Leia com atenção a linha de um worker.* Com quatro streams, um worker ficou sobrecarregado (p95 125,4 s), portanto 3,8 vezes superestima o ganho de um início com carga leve. Com um stream, quatro workers proporcionaram de 2,7 a 3,2 vezes a taxa de transferência de um worker.
+* *Adicione nós e sites do StorageGRID para aumentar a capacidade e a taxa de transferência.* O endpoint e as tabelas permanecem os mesmos. Na execução do TPC-DS, os workers usaram cerca de 31 dos 32 núcleos, enquanto o StorageGRID permaneceu abaixo de 14% de CPU, portanto, nesse tamanho, os workers definiram o limite, e não o storage.
+* *Monitore o endpoint à medida que o número de workers aumenta.* Todos os workers leem através do mesmo endpoint S3, portanto, verifique a taxa de transferência do endpoint e do grupo de HA do balanceador de carga conforme você adiciona workers. Pontos de partida acima de quatro workers:
+* *Amplie a computação de GPU por worker.* Cada worker com GPU usa uma A100. O ganho em relação a um worker com CPU dependia do tamanho dos dados: 0.94 vez no fator de escala 100, 1.57 vez no 200 e 1.33 vez no 300. Comece com um worker com GPU e verifique o tamanho da junção em relação ao pool de memória de 38.87 GB antes de adicionar mais.
+
+
+Comece a dimensionar o StorageGRID com foco no desempenho. Dimensione a grade com base na taxa de transferência agregada para ingestão e leituras, no número de fluxos de cliente simultâneos e na largura de banda da rede dos clientes, passando pelos balanceadores de carga e chegando à grade. A taxa de transferência agregada vem do número de nós de storage e de sites, portanto a contagem de nós é a principal alavanca. Nós com discos giratórios oferecem uma forte taxa de transferência sequencial para objetos de tamanho médio a grande, portanto podem atender às metas de largura de banda quando um número suficiente deles é implantado. Nós all-flash só são necessários se as metas de latência ou a simultaneidade de leitura forem além do que os HDDs podem oferecer. Nós híbridos são um meio-termo razoável se o ambiente combinar necessidades de taxa de transferência e latência. O comportamento de ingestão do ILM e o esquema de codificação de apagamento podem ajudar no desempenho. Você pode combinar nós com diferentes características de desempenho com regras de ILM para mover dados ao longo do tempo e criar uma solução com vários níveis de desempenho.
+
+Em seguida, dimensione a capacidade com base nessa linha de base de desempenho. Comece pela capacidade utilizável: parta do conjunto de dados total, da taxa de crescimento ao longo da vida útil planejada e da sobrecarga de proteção da política de ILM. A codificação de apagamento, como 4+2 ou 6+3, adiciona cerca de 1,5x, enquanto a replicação de três cópias adiciona 3x. Deixe uma margem para que a grid possa absorver a perda de um nó e ser reconstruída sem operar perto da capacidade total. Objetos maiores se adaptam bem a nós com discos giratórios de alta densidade, portanto um híbrido HDD/FLASH geralmente é uma escolha econômica para a maior parte da capacidade.
+
+Para crescimento, a expansão horizontal por meio da adição de nós de armazenamento aumenta a capacidade e a taxa de transferência simultaneamente e escala linearmente, o que a torna o caminho usual para um grid. A expansão vertical por meio da adição de gavetas de expansão aos appliances existentes é eficiente quando houver suporte e espaço disponível.

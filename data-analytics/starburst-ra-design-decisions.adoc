@@ -1,0 +1,43 @@
+---
+sidebar: sidebar 
+permalink: data-analytics/starburst-ra-design-decisions.html 
+keywords: design decisions, ilm, object lock, consistency level, sts, starburst, storagegrid 
+summary: Cada decisão de projeto que você deve tomar antes da primeira carga, o que recomendamos, quando usá-la, por que e os prós e contras. 
+---
+= Decisões de projeto
+:hardbreaks:
+:allow-uri-read: 
+:nofooter: 
+:icons: font
+:linkattrs: 
+:imagesdir: ../media/
+
+
+[role="lead"]
+Cada linha abaixo representa uma decisão a ser tomada antes do primeiro carregamento: o que recomendamos, quando usar, por que e qual é o custo. O ILM posiciona um objeto quando ele é gravado, e o Object Lock só pode ser ativado quando um bucket é criado, portanto defina isso primeiro.
+
+[cols="15%,22%,19%,24%,20%"]
+|===
+| Decisão | O que recomendamos | Quando usar | Por que | Compensação 
+
+
+| Endpoint e namespace | Um bucket por conjunto de tabelas governadas, e um endpoint HTTPS em um grupo de HA do balanceador de carga para cada mecanismo. | Vários mecanismos ou sites leem as mesmas tabelas. | Cada mecanismo usa uma única tabela em vez de cópias por site, com um único local para certificados e regras de acesso. Os clientes em dois endpoints de site leem o mesmo objeto (3,802 B, mesmo ETag). | O endpoint se torna uma dependência compartilhada, portanto use um grupo de HA e planeje a renovação do certificado. 
+
+
+| Posicionamento de ILM | Mantenha os metadados e os arquivos de até 1 MB como uma cópia completa por site e use a codificação de apagamento (2{plus}1) para objetos com mais de 1 MB. | Uma grade de três locais com arquivos de metadados pequenos e arquivos de dados grandes. | A codificação de apagamento armazena cerca de 1,5 vez os dados, em comparação com 3 vezes no caso de cópias completas, e objetos pequenos se beneficiam pouco disso. O ILM manteve três réplicas de cada arquivo de metadados e aplicou codificação de apagamento ao arquivo de dados de 12,48 MB. | Defina a política antes do primeiro carregamento: o ILM coloca um objeto quando ele é gravado, e alterar a tag posteriormente faz com que o ILM reavalie os objetos existentes. 2{plus}1 em três sites não tem redundância sobressalente enquanto um site estiver inativo. 
+
+
+| Modo de bloqueio de objeto | Habilite o Bloqueio de Objeto ao criar o bucket principal, com uma retenção padrão. Use Governança quando alguns administradores precisarem de uma saída, e Conformidade quando ninguém puder substituir. | Os arquivos de tabela devem sobreviver a uma exclusão acidental, a um pipeline com falha ou a um ataque de ransomware. | Uma versão bloqueada não pode ser excluída nem sobrescrita. No modo Governance, uma solicitação para reduzir a retenção foi recusada, e uma exclusão simples apenas adicionou um marcador de exclusão. | Arquivos bloqueados, inclusive os metadados, não podem ser removidos até o fim da retenção, portanto DROP TABLE e a manutenção não liberam espaço livre. Mantenha cópias de trabalho em um bucket desbloqueado separado. Um período de Compliance definido como muito longo não pode ser reduzido. 
+
+
+| Nível de consistência | Use strong-global quando todos os sites precisarem ver cada gravação ao mesmo tempo. Use read-after-new-write ou strong-site quando a tabela precisar permanecer gravável mesmo com falha em um local. | Sites ativo/ativo. | O nível determina quantos sites participam de cada gravação. Os buckets do laboratório usaram strong-global. | O protocolo strong-global exige que todos os sites estejam acessíveis, portanto as gravações podem falhar durante uma falha no local. Teste uma gravação com um site inativo antes de entrar em produção. 
+
+
+| Identidade e STS | Atribua a cada mecanismo sua própria identidade e uma função STS com o mínimo de privilégios necessários, com sessões de 15 a 60 minutos. Envie o log de auditoria para um armazenamento no qual os mecanismos não possam gravar. | Vários mecanismos compartilham os dados. | Somente as chaves de identidade foram recusadas nas cinco chamadas, o Spark e o Flink renovaram sessões de 15 minutos sem falhas, e cada uma das 7.801 solicitações de log de auditoria foi associada a um mecanismo. | Mais funções para gerenciar. Uma alteração na política de confiança levou mais de 10,5 minutos para entrar em vigor, portanto, bloqueie um chamador fazendo a rotação ou desativando sua chave. O log de auditoria não registrou nenhuma recusa, portanto, use os logs do mecanismo para ver as negações. 
+
+
+| Escritores simultâneos | Configure o Starburst, o Spark e o Flink para gravarem na mesma tabela com o parâmetro `commit.retry.num-retries` definido em cada gravador. Crie cada tabela uma única vez a partir de um dos mecanismos e use a mesma versão do Iceberg em todos os mecanismos (1.11.0 no laboratório). | Mais de um mecanismo grava a mesma tabela. | O primeiro commit vence, e os outros tentam novamente. Quatro inserções paralelas não causaram perda nem duplicação de linhas enquanto Spark e Flink também gravavam. | Gravações com falha ou tentadas novamente deixam arquivos órfãos (11 arquivos de metadados órfãos em uma execução e 5 manifestos temporários de cerca de 36 KB do Flink). Execute remove_orphan_files com uma retenção maior que a da sua gravação mais longa (7 dias neste guia). 
+
+
+| Nó de cache | Adicione um nó de gateway com um volume de cache somente quando as leituras de armazenamento limitarem a consulta. | Os mesmos arquivos são lidos repetidamente, e os workers têm CPU ociosa. | Leituras repetidas vieram do cache com resultados idênticos. | Os tempos de consulta não mudaram no laboratório, porque os workers estavam usando cerca de 31 dos seus 32 núcleos. Verifique primeiro o uso da CPU pelos workers. 
+|===

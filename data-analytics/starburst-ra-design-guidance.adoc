@@ -1,0 +1,102 @@
+---
+sidebar: sidebar 
+permalink: data-analytics/starburst-ra-design-guidance.html 
+keywords: design guidance, risk, uptime, scale, performance, starburst, storagegrid 
+summary: Orientações agrupadas de acordo com o resultado de que você precisa, menor risco, maior tempo de atividade, escalabilidade, desempenho e velocidade de implementação. 
+---
+= Diretrizes de design por resultado
+:hardbreaks:
+:allow-uri-read: 
+:nofooter: 
+:icons: font
+:linkattrs: 
+:imagesdir: ../media/
+
+
+[role="lead"]
+Esta seção agrupa as orientações pelo resultado de que você precisa. A tabela relaciona cada resultado à funcionalidade do StorageGRID por trás dele e às evidências de laboratório no Apêndice A, e as listas a seguir apresentam as etapas.
+
+[cols="19%,35%,46%"]
+|===
+| Resultado | O que o StorageGRID oferece | Evidências do laboratório (Apêndice A) 
+
+
+| Menor risco | Object Lock em arquivos de tabela, e direitos aplicados por mecanismo no armazenamento. | O Object Lock recusou a exclusão de uma versão bloqueada e a redução da sua retenção. Apenas as chaves de identidade foram recusadas nas cinco chamadas, e cada uma das 7.801 solicitações de log de auditoria foi atribuída a um mecanismo. 
+
+
+| Maior tempo de atividade | O ILM coloca dados e metadados em todos os locais, e um único endpoint atende a todos eles. | O ILM manteve três réplicas de cada arquivo de metadados e aplicou codificação de apagamento ao arquivo de dados de 12,48 MB 2{plus}1 nos três sites. Os clientes em dois endpoints de site leram o mesmo objeto (3.802 B, mesmo ETag). 
+
+
+| Escala | Um namespace com até um trilhão de objetos e 800 PB, além da compactação automática dos arquivos gerados pelas tabelas. | Quatro inserções paralelas não causaram perda nem duplicação de linhas. O LakeOps compactou uma tabela de 10 arquivos pequenos em 1 arquivo e uma tabela de 36 arquivos de dados e 12 arquivos de exclusão em 1 arquivo de dados com as mesmas 565 linhas. 
+
+
+| Desempenho | Uma cópia do Iceberg que os motores de CPU e GPU leem diretamente e um nó de cache para leituras repetidas. | Um A100 concluiu 22 consultas TPC-H 1,57 vezes mais rápido do que um worker de CPU de 32 núcleos com fator de escala 200 e 1,33 vezes mais rápido com fator de escala 300, além de até 6,58 vezes mais rápido em uma única consulta. A CPU foi mais rápida em oito consultas. 
+
+
+| Velocidade de implementação | Um endpoint, um catálogo e arquivos Iceberg abertos, para que cada mecanismo se conecte sem uma tarefa de exportação. | Starburst, Spark e Flink leram e escreveram uma tabela em um bucket e retornaram a mesma contagem e soma. Uma tabela escrita pela versão da CPU foi lida pela versão da GPU. 
+|===
+
+
+[[lower-risk]]
+== Menor risco
+
+* *Crie o armazenamento antes dos dados.* Crie o bucket, as regras do ILM e a política, ative-a e defina a tag da política antes do primeiro carregamento, pois o ILM posiciona um objeto quando ele é gravado. Alterar a tag posteriormente faz com que o ILM reavalie os objetos existentes, o que leva tempo e carga.
+* *Proteja a golden copy com o Object Lock.* Habilite-o ao criar o bucket, pois ele não pode ser adicionado a um bucket existente. Defina uma retenção padrão e verifique se o versionamento mostra Enabled. Uma exclusão simples adiciona apenas um marcador de exclusão, e a versão bloqueada permanece, portanto não interprete uma exclusão aceita como uma falha do bloqueio.
+* *Escolha Governance ou Compliance para corresponder às suas regras de retenção.* Use Compliance quando uma regulamentação ou política disser que ninguém pode excluir os dados nem reduzir a retenção. Nenhum usuário pode ignorar essa configuração, e um período definido como muito longo não pode ser reduzido. Use Governance quando você quiser proteção contra acidentes e pipelines problemáticos, mas ainda precisar de uma alternativa. Um usuário com a permissão de bypass pode ignorar essa configuração, portanto conceda essa permissão a apenas alguns administradores. Nos dois modos, defina a retenção para não ser maior do que o tempo necessário para manter os dados.
+* *Planeje o bucket bloqueado antes de bloqueá-lo.* O Object Lock bloqueia todos os arquivos que o Starburst grava, inclusive os metadados, portanto os comandos DROP TABLE e a manutenção do Iceberg não podem removê-los até o fim do período de retenção. A política de ILM para o bucket deve manter duas cópias ou uma cópia com codificação de apagamento, com uma linha do dia 0 e uma linha permanente.
+* *Mantenha as cópias de trabalho em um bucket separado e desbloqueado.* Um bucket de branch não é um backup, e o Starburst não consegue usar uma tabela por meio de uma branch porque os metadados do Iceberg contêm caminhos absolutos para o bucket base. Crie cópias de trabalho com CTAS no bucket de trabalho.
+* *Atribua a cada mecanismo sua própria identidade e imponha seus direitos no armazenamento.* As funções do Starburst não protegem o bucket, pois qualquer usuário com a chave do bucket pode ler ou excluir os arquivos. Use uma função do STS e uma política de bucket ou de grupo para cada mecanismo, utilize chaves separadas para o carregador, o Starburst e os leitores, e mantenha a chave de administrador do locatário fora de cada mecanismo.
+* *Use credenciais de curta duração e interrompa um chamador ao rotacionar ou desativar a chave dele.* Uma chave de identidade sozinha só pode chamar AssumeRole para uma sessão de 15 a 60 minutos, e o Spark e o Flink renovaram sessões de 15 minutos sem falhas. Depois que um usuário foi removido de uma política de confiança, novas credenciais ainda foram emitidas por mais de 10,5 minutos, portanto não confie em uma alteração na política de confiança para interromper um chamador.
+* *Conceda privilégios no nível da tabela no Starburst.* Use a interface web ou a API REST e conceda a uma função que corresponda a um job. Com iceberg.security=allow-all no catálogo, o comando SQL GRANT ON TABLE falha.
+* *Mantenha a trilha de auditoria fora do alcance dos mecanismos.* O log de auditoria identifica o usuário, a função e a sessão de cada solicitação, mas nenhuma de suas linhas (no log de auditoria do teste de laboratório, 27.999 linhas) registrou uma recusa. Use os logs dos mecanismos para ver as negações e envie o log de auditoria para um armazenamento em que os mecanismos não possam gravar.
+* *Use HTTPS e mantenha as chaves fora de arquivos.* Use um certificado da sua própria CA no endpoint do S3, mantenha as chaves em segredos do Kubernetes, nunca em arquivos de valores, scripts ou logs, e planeje a rotação de chaves. Ative a autenticação do Starburst.
+
+
+
+
+[[higher-uptime]]
+== Maior tempo de atividade
+
+* *Escolha o nível de consistência para a interrupção que você precisa suportar.* Os sites active/active mantêm os dados em todos os sites, mas o nível de consistência decide se as gravações continuam quando um site está inativo. O strong-global exige que todos os sites estejam acessíveis, portanto as gravações podem falhar durante uma falha no local. Para uma tabela que deve continuar gravável, use read-after-new-write ou strong-site e teste uma gravação com um site inativo antes da produção.
+* *Escolha o esquema de codificação de apagamento para a quantidade de sites que você possui.* O EC 2&#43;1 em três sites sobrevive à perda de um site, mas não tem redundância sobressalente enquanto esse site estiver inativo, portanto repare um site com falha antes de uma segunda falha. Verifique a distribuição real do tamanho dos arquivos antes de prometer uma economia de capacidade.
+* *Conheça o comportamento de ingestão.* O commit duplo reconhece um upload após a criação de cópias provisórias, antes do posicionamento final no ILM. O Balanced tenta o posicionamento especificado no ILM durante a ingestão, mas pode recorrer a cópias provisórias. Use o Strict quando o posicionamento necessário tiver de ser concluído antes que uma gravação seja reconhecida; caso contrário, confirme o posicionamento final com uma pesquisa de metadados do objeto.
+* *Coloque todos os engines em um único endpoint atrás de um balanceador de carga.* Use um endpoint S3 e STS em um grupo de HA com balanceador de carga, e não um único nó de storage, para que a perda de um nó de gateway não interrompa um engine.
+* *Altere a política ILM com cuidado.* Clone uma política ativa para alterá-la, simule-a antes de ativá-la e leia o histórico de ativação para ver quem alterou o quê. Use uma tag de política por bucket e altere-a raramente, em um período de baixa atividade.
+
+
+
+
+[[scale]]
+== Escala
+
+* *Associe o ILM ao tamanho do objeto.* Associe o bucket exato com "igual a", mantenha um limite de 1 MB (ou um tamanho maior, dependendo do seu ambiente) na regra de codificação de apagamento e coloque a regra mais específica primeiro e uma regra genérica por último, pois a primeira regra correspondente prevalece. Metadados e arquivos pequenos mantêm cópias completas, uma por site.
+* *Use um catálogo e um proprietário de tabela.* Direcione todos os motores para o mesmo catálogo Glue do plano de controle, crie cada tabela uma única vez a partir de um motor e use a mesma versão do Iceberg em todos os motores (1.11.0 no laboratório).
+* *Planeje escritas simultâneas.* Conflitos ocorrem no commit, quando dois writers começam a partir do mesmo snapshot. O primeiro commit vence, e o outro tenta novamente. Defina `commit.retry.num-retries` em cada writer, mantenha as escritas curtas e teste os writers juntos antes da produção. No laboratório, quatro inserções paralelas do Starburst, enquanto o Spark e o Flink também escreviam, não causaram nenhuma linha perdida nem duplicada.
+* *Limpe arquivos órfãos.* Uma gravação com falha ou repetida deixa arquivos que nenhum snapshot usa, e um mecanismo sem permissão de exclusão deixa ainda mais. O Flink, que não tinha permissão de exclusão no laboratório, deixou avisos AccessDenied e 5 manifestos temporários de cerca de 36 KB. Execute remove_orphan_files com uma retenção maior que a da sua gravação mais longa (7 dias neste guia) ou conceda ao mecanismo permissão de exclusão no próprio prefixo.
+* *Mantenha todas as tabelas.* Execute optimize, expire_snapshots e remove_orphan_files em uma programação. O ILM mantém os dados para sempre, portanto o espaço é liberado apenas por essa manutenção. Expirar snapshots remove a viagem no tempo, portanto mantenha os snapshots pela janela de que você precisa. Compacte muitas inserções pequenas, porque arquivos abaixo do limite de 1 MB são armazenados como três cópias completas.
+* *Automatize a compactação com o LakeOps.* Dê a ela seu próprio bucket e uma chave limitada a esse bucket, mantenha a chave em um segredo do Kubernetes e torne o banco de dados do portal persistente. O planejador planeja uma tabela apenas uma vez, portanto reinicie o coordenador e os workers juntos depois de carregar uma tabela. Espere arquivos de exclusão após exclusões no nível da linha: a compactação aplicou as exclusões, e a limpeza removeu os arquivos de exclusão restantes após reiniciar pela segunda vez.
+
+
+
+
+[[performance]]
+== Desempenho
+
+* *Escolha o mecanismo de acordo com a carga de trabalho.* Com fatores de escala de 200 e 300, um A100 superou um worker de CPU de 32 núcleos em junções e agregações grandes (Q9 até 6,58 vezes, Q13 até 4,38 vezes). A CPU foi tão rápida quanto ou mais rápida em consultas curtas e com fator de escala de 100 (0,94 vezes). Ambos os mecanismos leem a mesma cópia do Iceberg, então você pode executar ambos e direcionar cada consulta para o melhor deles.
+* *Dimensione para a memória da GPU, não apenas para os núcleos.* Uma consulta que precisa de mais do que o pool de memória da GPU falha na GPU. O pool da A100 no laboratório tinha 38,87 GB. Verifique o tamanho dos dados e da junção em relação ao pool da placa que você pretende usar.
+* *Ative a execução na GPU e verifique se ela está ativada.* Defina gpu-execution=true e experimental.force-single-node-query=true no coordenador, task.gpu-execution.enabled=true em cada worker e solicite nvidia.com/gpu: 1 por worker. Não defina a propriedade de worker no coordenador: o Starburst Enterprise falha na inicialização. Use EXPLAIN ANALYZE para ver quais partes de um plano rodaram na GPU. Rotule e aplique taint ao nó de GPU para que apenas a versão de GPU rode nele.
+* *Compare as mesmas consultas.* Compare as contagens de linhas e um hash das linhas classificadas nas consultas que ambos os mecanismos concluíram e relate qualquer consulta com falha ao lado dos tempos.
+* *Adicione um nó de cache quando as leituras do armazenamento limitarem a consulta.* No laboratório, as leituras repetidas vieram do cache com resultados idênticos, mas os tempos de consulta não mudaram porque os workers estavam usando cerca de 31 dos seus 32 núcleos. Verifique a CPU do worker e a carga do nó de storage antes de adicionar um.
+
+
+
+
+[[speed-of-implementation]]
+== Velocidade de implementação
+
+* *Construa a partir do armazenamento.* Crie primeiro o bucket, a política de ILM, o endpoint e as chaves, depois o catálogo e o Starburst, e por último os outros mecanismos. Adicione o nó de GPU e o LakeOps por último. Cada camada pode ser verificada antes que a próxima dependa dela.
+* *Execute a pré-verificação de gravações grandes em cada nova grade.* Coloque um objeto de 2 MB em uma chave de dados antes de qualquer outra coisa, para que um caminho de rede que rejeite gravações grandes apareça antes da primeira carga.
+* *Verifique a rede de pods antes de instalar a versão de GPU.* Se o host da GPU tiver várias interfaces de rede, confirme se os pods em cada nó conseguem se comunicar entre si e com o coordenador, e se o túnel do nó usa a interface rápida. Instale somente quando todos os nós estiverem em Ready.
+* *Verifique todos os catálogos do Iceberg no Starburst Enterprise antes de atualizar a produção.* O Starburst Enterprise rejeitou dois catálogos que definiam s3.iam-role sem s3.auth-type=IAM_ROLE, portanto a atualização foi revertida. Adicionar a propriedade é a correção esperada. Execute a mesma verificação antes de migrar para a versão 2026.6.0 ou posterior.
+* *Experimente uma nova versão em seu próprio namespace.* O LakeOps foi executado em seu próprio namespace no Starburst Enterprise 2026.6.0 ou posterior.
+
